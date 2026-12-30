@@ -3,119 +3,83 @@ namespace WorkingMk2AmmoForNPC.Source
 open System
 open System.Collections.Generic
 open System.Numerics
+open LowLevelEvents.Source
 open StandardGameOperations.Source
 
 [<Sealed>]
-type private TracerRuntimeState() =
+type private MagazineState() =
     member val Initialized = false with get, set
     member val LastClipAmmo : int option = None with get, set
     member val ShotNumber = 0 with get, set
     member val Quota = MagazineQuotaState()
 
+[<Struct>]
+type internal ShotFacts =
+    { WeaponHash: uint32
+      Cadence: TracerCadence option
+      ClipAmmo: int option
+      ClipSize: int
+      IsReloading: bool }
+
 [<Sealed>]
-type internal ShooterState(balance: Mk2BalanceSettings) =
-    let incendiaryStates = Dictionary<int, WeibullIgnitionState>()
-    let tracerStates = Dictionary<uint32, TracerRuntimeState>()
+type internal ShooterState() =
+    let ignitions = Dictionary<int, WeibullIgnitionState>()
+    let magazines = Dictionary<struct (int * uint32), MagazineState>()
 
-    let getIgnitionState victimHandle =
-        match incendiaryStates.TryGetValue(victimHandle) with
-        | true, state -> state
+    let getOrAdd (items: Dictionary<'key, 'value>) key create =
+        match items.TryGetValue(key) with
+        | true, value -> value
         | _ ->
-            let state = WeibullIgnitionState()
-            incendiaryStates.Add(victimHandle, state)
-            state
+            let value = create ()
+            items.Add(key, value)
+            value
 
-    let getTracerState weaponHash =
-        match tracerStates.TryGetValue(weaponHash) with
-        | true, state -> state
-        | _ ->
-            let state = TracerRuntimeState()
-            tracerStates.Add(weaponHash, state)
-            state
-
-    member _.ShouldIgniteIncendiary(victim: Ped) =
-        if victim.Value = 0 then
-            false
-        else
-            match balance.IncendiaryIgnitionMode with
-            | IncendiaryIgnitionMode.Always -> true
-            | IncendiaryIgnitionMode.Never -> false
-            | IncendiaryIgnitionMode.Weibull ->
-                let ignition = getIgnitionState victim.Value
-                ignition.TryNext(balance.IncendiaryIgnition)
+    member _.DecideWhenFired(step: FormulaStep, facts: ShotFacts) =
+        let magazine = getOrAdd magazines (struct (step.Index, facts.WeaponHash)) MagazineState
+        let rate = match step.Chance with | Chance.FixedQuota value -> value | _ -> 0.0
+        let isReloaded =
+            facts.IsReloading ||
+            match magazine.LastClipAmmo, facts.ClipAmmo with
+            | Some previous, Some current -> current > previous
             | _ -> false
+        if not magazine.Initialized || isReloaded then
+            magazine.Initialized <- true
+            magazine.ShotNumber <- 0
+            magazine.Quota.Reset(max 1 facts.ClipSize, rate)
+        magazine.ShotNumber <- magazine.ShotNumber + 1
+        if facts.ClipAmmo.IsSome then magazine.LastClipAmmo <- facts.ClipAmmo
+        match step.Chance with
+        | Chance.FixedQuota _ -> rate >= 1.0 || (rate > 0.0 && magazine.Quota.TakeNext())
+        | _ -> facts.Cadence |> Option.exists (fun cadence -> not (TracerCadence.isTracerShot magazine.ShotNumber cadence))
 
-    member _.ResolveTracerBoost(
-        weaponHash: uint32,
-        cadence: TracerCadence,
-        clipAmmo: int option,
-        clipSize: int,
-        isReloading: bool) =
-        let state = getTracerState weaponHash
-        let reloadDetected =
-            isReloading ||
-            match state.LastClipAmmo, clipAmmo with
-            | Some previous, Some current when current > previous -> true
-            | _ -> false
-
-        if not state.Initialized || reloadDetected then
-            state.Initialized <- true
-            state.ShotNumber <- 0
-            state.Quota.Reset(max 1 clipSize, balance.HeavyRevolverTracerBoostRate)
-
-        state.ShotNumber <- state.ShotNumber + 1
-        match clipAmmo with
-        | Some value -> state.LastClipAmmo <- Some value
-        | None -> ()
-
-        if cadence.UsesFixedQuota then
-            match balance.HeavyRevolverTracerBoostMode with
-            | HeavyRevolverTracerBoostMode.Always -> true
-            | HeavyRevolverTracerBoostMode.Never -> false
-            | HeavyRevolverTracerBoostMode.MagazineQuota -> state.Quota.TakeNext()
-            | _ -> false
-        else
-            not (TracerCadence.isTracerShot state.ShotNumber cadence)
+    member _.DecideNow(step: FormulaStep) =
+        match step.Chance with
+        | Chance.Always -> true
+        | Chance.Weibull profile -> (getOrAdd ignitions step.Index (fun () -> WeibullIgnitionState(profile))).TryNext()
+        | _ -> false
 
     member _.Clear() =
-        incendiaryStates.Clear()
-        tracerStates.Clear()
+        ignitions.Clear()
+        magazines.Clear()
 
 [<Sealed>]
 type internal ShooterRuntimeState(
     ped: Ped,
-    balance: Mk2BalanceSettings,
     firstSeenAt: TimeSpan) =
     member _.Ped = ped
-    member _.Effects = ShooterState(balance)
+    member val Effects = ShooterState()
     member val LastSeenAt = firstSeenAt with get, set
-
-[<Sealed>]
-type internal AimContext(
-    sequence: uint64,
-    shooterAddress: uint64,
-    shooter: Ped,
-    victimAddress: uint64,
-    victim: Ped) =
-    member _.Sequence = sequence
-    member _.ShooterAddress = shooterAddress
-    member _.Shooter = shooter
-    member _.VictimAddress = victimAddress
-    member _.Victim = victim
 
 [<Sealed>]
 type internal VictimRuntimeState(
     victimAddress: uint64,
     victim: Ped,
-    lastKnown: PedVitals,
-    sequence: uint64) =
+    lastKnown: PedVitals) =
     member val VictimAddress = victimAddress with get, set
     member _.Victim = victim
     member val LastKnown = lastKnown with get, set
-    member val Sequence = sequence with get, set
-    member val Revision = 0UL with get, set
 
-[<Struct>]
+[<Struct; NoComparison>]
 type internal PedDamageObservation =
     {
         Before: PedVitals
@@ -124,25 +88,52 @@ type internal PedDamageObservation =
         HealthLoss: int
         ObservedDamage: int
     }
+    static member Empty =
+        { Before = PedVitals(0, 0)
+          After = PedVitals(0, 0)
+          ArmourLoss = 0
+          HealthLoss = 0
+          ObservedDamage = 0 }
+
+[<Struct; NoComparison>]
+type internal VehicleImpact =
+    { Struck: Vehicle
+      At: Vector3
+      Direction: Vector3 }
+
+[<Struct; NoComparison>]
+type internal VehicleLoss =
+    { Damaged: Vehicle
+      Losses: (VehicleHealthChannels * single) list }
+
+[<Sealed>]
+type internal VehicleRuntimeState() =
+    member val Known : Map<VehicleHealthChannels, single> = Map.empty with get, set
+    member val ReadAt = TimeSpan.Zero with get, set
+
+[<Struct; NoComparison>]
+type internal PersonBehindCover =
+    { Person: Ped
+      Before: PedVitals
+      Damage: single }
+
+[<NoComparison>]
+type internal PendingBlast =
+    { DueAt: TimeSpan
+      People: PersonBehindCover list }
 
 [<Sealed>]
 type internal ShotContext(
-    sequence: uint64,
-    shooterAddress: uint64,
+    shot: Shot,
     shooter: Ped,
-    weaponHash: uint32,
     rule: ComponentRule,
-    tracerBoost: bool,
-    expiresAt: TimeSpan,
-    engagement: CombatEngagement option) =
-    member _.Sequence = sequence
-    member _.ShooterAddress = shooterAddress
+    passed: Set<int>,
+    expiresAt: TimeSpan) =
+    member _.Shot = shot
     member _.Shooter = shooter
-    member _.WeaponHash = weaponHash
     member _.Rule = rule
-    member _.TracerBoost = tracerBoost
+    member _.Passed = passed
     member _.ExpiresAt = expiresAt
-    member _.Engagement = engagement
-    member val ImpactApplied = false with get, set
-    member val DamageApplied = false with get, set
-    member val ImpactPosition : Vector3 option = None with get, set
+    member val PeopleReached = HashSet<int>()
+    member val VehicleHit : VehicleImpact voption = ValueNone with get, set
+    member val VehicleLoss : VehicleLoss voption = ValueNone with get, set

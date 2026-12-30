@@ -5,225 +5,147 @@ open System.Collections.Generic
 open StandardGameOperations.Source
 
 [<Sealed>]
-type private FireState(victim: Ped) =
+type private FireState(victim: Ped, startedAt: TimeSpan, seconds: double, burnSeconds: double option) =
     member _.Victim = victim
-    member val ActiveSince : TimeSpan option = None with get, set
-    member val LastRequestAt = TimeSpan.Zero with get, set
+    member _.StartedAt = startedAt
+    member _.BurnSeconds = burnSeconds
+    member val Deadline = startedAt + TimeSpan.FromSeconds seconds with get, set
+    member val DiedAt: TimeSpan voption = ValueNone with get, set
+    member val IsLeaving = false with get, set
 
 [<Sealed>]
 type internal Mk2Effects(game: GameAccess) =
     do ArgumentNullException.ThrowIfNull(game)
 
-    let incendiaryFireDuration = TimeSpan.FromMilliseconds 3000.0
-    let fireRequestInterval = TimeSpan.FromMilliseconds 250.0
+    let timeToCatchFire = TimeSpan.FromMilliseconds 500.0
     let fires = Dictionary<int, FireState>()
-    let fireRemovalBuffer = ResizeArray<int>()
-
-    let isLiveVictim (ped: Ped) =
-        game.IsValidPed(ped) && not (game.IsDead(ped))
-
-    let canReceiveSecondaryEffect (ped: Ped) =
-        isLiveVictim ped && game.CanReceiveSyntheticDamage(ped)
+    let finished = ResizeArray<int>()
+    let mutable forcedOut = 0UL
 
     let toDamageUnits (value: single) =
-        if not (Single.IsFinite(value)) || value <= 0f then
-            0
+        if not (Single.IsFinite(value)) || value <= 0f then 0
+        else int (Math.Min(Math.Round(double value, MidpointRounding.AwayFromZero), double Int32.MaxValue))
+
+    let change victim armourChange healthChange =
+        let vitals = game.ReadPedVitals(victim)
+        let armour = max 0 (vitals.Armour + armourChange)
+        let health = max 0 (vitals.Health + healthChange)
+        if armour <> vitals.Armour then game.SetPedArmour(victim, armour)
+        if health <> vitals.Health then game.SetPedHealth(victim, health)
+        armour <> vitals.Armour || health <> vitals.Health
+
+    let addDamage victim (observation: PedDamageObservation) part share =
+        match part with
+        | DamagePart.HealthLoss -> change victim 0 -(toDamageUnits (single observation.HealthLoss * share))
+        | DamagePart.ArmourLoss -> change victim -(toDamageUnits (single observation.ArmourLoss * share)) 0
+        | DamagePart.Damage ->
+            let amount = toDamageUnits (single observation.ObservedDamage * share)
+            let stopped = min amount (game.ReadPedVitals(victim).Armour)
+            change victim -stopped -(amount - stopped)
+        | DamagePart.VehicleLoss -> false
+
+    let pierceArmour victim (observation: PedDamageObservation) healthShare armourShare =
+        let damage = single observation.ObservedDamage
+        if observation.ObservedDamage <= 0 || observation.Before.Armour <= 0 then false
         else
-            let rounded = Math.Round(double value, MidpointRounding.AwayFromZero)
-            if rounded >= double Int32.MaxValue then Int32.MaxValue
-            else max 0 (int rounded)
+            let armourLoss = min observation.Before.Armour (toDamageUnits (damage * armourShare))
+            let healthLoss = toDamageUnits (damage * healthShare)
+            change victim (observation.ArmourLoss - armourLoss) (observation.HealthLoss - healthLoss)
 
-    let saturatingAdd current delta =
-        if delta <= 0 then current
-        elif current > Int32.MaxValue - delta then Int32.MaxValue
-        else current + delta
+    let keepDamage victim (observation: PedDamageObservation) share =
+        let returned loss = toDamageUnits (single loss * (1f - share))
+        change victim (returned observation.ArmourLoss) (returned observation.HealthLoss) |> ignore
+        true
 
-    let setHealthIfChanged victim current target =
-        let clamped = max 0 target
-        if clamped = current then
-            false
+    let isBurning (victim: Ped) = fires.ContainsKey(victim.Value) || game.IsOnFire(victim)
+
+    let ignite (victim: Ped) now seconds leavesVehicle burnSeconds =
+        if fires.ContainsKey(victim.Value) || not (game.StartFire(victim)) then false
         else
-            game.SetPedHealth(victim, clamped)
-            true
+            let state = FireState(victim, now, seconds, burnSeconds)
+            if leavesVehicle && game.IsInVehicle(victim) && game.JumpOut(victim) then
+                state.IsLeaving <- true
+                forcedOut <- forcedOut + 1UL
+            fires.TryAdd(victim.Value, state)
 
-    let setArmourIfChanged victim current target =
-        let clamped = max 0 target
-        if clamped = current then
-            false
-        else
-            game.SetPedArmour(victim, clamped)
-            true
+    let die (state: FireState) now =
+        if ValueOption.isNone state.DiedAt then
+            state.DiedAt <- ValueSome now
+            state.BurnSeconds |> Option.iter (fun seconds -> state.Deadline <- now + TimeSpan.FromSeconds seconds)
 
-    let applyAdditionalDamage victim amount =
-        if amount <= 0 then
-            false
-        else
-            let vitals = game.ReadPedVitals(victim)
-            let armourLoss = min vitals.Armour amount
-            let remaining = amount - armourLoss
-            let mutable changed = false
-            if armourLoss > 0 then
-                game.SetPedArmour(victim, vitals.Armour - armourLoss)
-                changed <- true
-            if remaining > 0 then
-                let targetHealth = max 0 (vitals.Health - remaining)
-                if targetHealth < vitals.Health then
-                    game.SetPedHealth(victim, targetHealth)
-                    changed <- true
-            changed
+    let keepBurningOutside (state: FireState) =
+        if not (game.IsInVehicle(state.Victim)) then
+            state.IsLeaving <- false
+            game.StartFire(state.Victim) |> ignore
 
-    let applyHollowPoint victim (observation: PedDamageObservation) =
-        let damage = observation.ObservedDamage
-        if damage <= 0 || observation.ArmourLoss > 0 then
-            false
-        else
-            let extra = damage
-            setHealthIfChanged
-                victim
-                observation.After.Health
-                (observation.After.Health - extra)
+    member _.PeopleForcedOut = forcedOut
 
-    let applyArmorPiercing victim (observation: PedDamageObservation) =
-        let damage = observation.ObservedDamage
-        if damage <= 0 || observation.Before.Armour <= 0 then
-            false
-        else
-            let desiredArmourLoss =
-                min
-                    observation.Before.Armour
-                    (toDamageUnits (single damage * 0.20f))
-            let armourRestore =
-                max 0 (observation.ArmourLoss - desiredArmourLoss)
-            let targetArmour =
-                min
-                    observation.Before.Armour
-                    (observation.After.Armour + armourRestore)
-            let targetHealth = max 0 (observation.Before.Health - damage)
-            let armourChanged =
-                setArmourIfChanged victim observation.After.Armour targetArmour
-            let healthChanged =
-                setHealthIfChanged victim observation.After.Health targetHealth
-            armourChanged || healthChanged
+    member _.CanIgnite(victim: Ped) = not (isBurning victim)
 
-    let restoreIncendiaryFraction victim (observation: PedDamageObservation) =
-        let armourRestore = toDamageUnits (single observation.ArmourLoss * 0.10f)
-        let healthRestore = toDamageUnits (single observation.HealthLoss * 0.10f)
-        let targetArmour =
-            min observation.Before.Armour (observation.After.Armour + armourRestore)
-        let targetHealth =
-            min observation.Before.Health (observation.After.Health + healthRestore)
-        let armourChanged =
-            setArmourIfChanged victim observation.After.Armour targetArmour
-        let healthChanged =
-            setHealthIfChanged victim observation.After.Health targetHealth
-        armourChanged || healthChanged
-
-    let beginManagedFire (state: FireState) now =
-        game.StartFire(state.Victim)
-        state.ActiveSince <- Some now
-        state.LastRequestAt <- now
-
-    let tryIgniteNew (victim: Ped) now =
-        if not (canReceiveSecondaryEffect victim) ||
-           fires.ContainsKey(victim.Value) ||
-           game.IsOnFire(victim) then
-            false
-        else
-            let state = FireState(victim)
-            if not (fires.TryAdd(victim.Value, state)) then
-                false
-            else
-                let vehicle = game.GetCurrentVehicle(victim)
-                if game.IsValidVehicle(vehicle) then
-                    game.RequestLeaveVehicle(victim) |> ignore
-                else
-                    beginManagedFire state now
-                true
-
-    member _.TryApplyIncendiaryCoverIgnition(
-        victim: Ped,
-        now: TimeSpan,
-        shooterState: ShooterState) =
-        if not (canReceiveSecondaryEffect victim) ||
-           fires.ContainsKey(victim.Value) ||
-           game.IsOnFire(victim) then
-            false
-        elif shooterState.ShouldIgniteIncendiary(victim) then
-            tryIgniteNew victim now
-        else
-            false
-
-    member _.ApplyDirectPedDamage(
-        rule: ComponentRule,
-        balance: Mk2BalanceSettings,
-        ridiculousMode: bool,
-        tracerBoost: bool,
+    member _.RunPersonActions(
+        actions: StepAction list,
         victim: Ped,
         observation: PedDamageObservation,
-        now: TimeSpan,
-        shooterState: ShooterState) =
-        if not (isLiveVictim victim) ||
-           not (game.CanReceiveSyntheticDamage(victim)) ||
-           observation.ObservedDamage <= 0 then
-            false
-        else
-            match rule.Effect with
-            | Mk2AmmoEffect.HollowPoint when balance.HollowPointDamageHandlerEnabled ->
-                applyHollowPoint victim observation
-            | Mk2AmmoEffect.ArmorPiercing when balance.ArmorPiercingDamageHandlerEnabled ->
-                applyArmorPiercing victim observation
-            | Mk2AmmoEffect.Incendiary when balance.IncendiaryDamageHandlerEnabled ->
-                let restored = restoreIncendiaryFraction victim observation
-                let ignited =
-                    if shooterState.ShouldIgniteIncendiary(victim) then
-                        tryIgniteNew victim now
-                    else
-                        false
-                restored || ignited
-            | Mk2AmmoEffect.Tracer
-                when ridiculousMode &&
-                     balance.TracerDamageHandlerEnabled &&
-                     tracerBoost ->
-                let multiplier = max 1f balance.TracerDamageMultiplier
-                let extra =
-                    toDamageUnits (single observation.ObservedDamage * (multiplier - 1f))
-                applyAdditionalDamage victim extra
+        isLocked: bool,
+        burnSeconds: double option,
+        now: TimeSpan) =
+        let mutable changed = false
+        let run action =
+            match action with
+            | StepAction.Ignite(seconds, leavesVehicle) ->
+                let isLit = ignite victim now seconds leavesVehicle burnSeconds
+                changed <- changed || isLit
+                isLit
+            | _ when isLocked -> true
+            | StepAction.AddDamage(part, share) ->
+                let isAdded = addDamage victim observation part share
+                changed <- changed || isAdded
+                isAdded
+            | StepAction.PierceArmour(healthShare, armourShare) ->
+                let isPierced = pierceArmour victim observation healthShare armourShare
+                changed <- changed || isPierced
+                isPierced
+            | StepAction.KeepDamage share -> keepDamage victim observation share
             | _ -> false
+        actions |> List.forall run |> ignore
+        changed
 
-    member _.Advance(now: TimeSpan) =
-        if fires.Count > 0 then
-            fireRemovalBuffer.Clear()
-            for pair in fires do
-                let state = pair.Value
-                if not (game.IsValidPed(state.Victim)) ||
-                   game.IsDead(state.Victim) ||
-                   not (game.CanReceiveSyntheticDamage(state.Victim)) then
-                    if game.IsValidPed(state.Victim) then
-                        game.StopFire(state.Victim)
-                    fireRemovalBuffer.Add(pair.Key)
-                else
-                    match state.ActiveSince with
-                    | None ->
-                        let vehicle = game.GetCurrentVehicle(state.Victim)
-                        if game.IsValidVehicle(vehicle) then
-                            if now - state.LastRequestAt >= fireRequestInterval then
-                                game.RequestLeaveVehicle(state.Victim) |> ignore
-                                state.LastRequestAt <- now
-                        else
-                            beginManagedFire state now
-                    | Some activeSince ->
-                        if now - activeSince >= incendiaryFireDuration then
-                            game.StopFire(state.Victim)
-                            fireRemovalBuffer.Add(pair.Key)
-                        elif game.IsOnFire(state.Victim) then
-                            ()
-                        elif now - state.LastRequestAt >= fireRequestInterval then
-                            game.StartFire(state.Victim)
-                            state.LastRequestAt <- now
-            for handle in fireRemovalBuffer do
-                fires.Remove(handle) |> ignore
+    member _.HitWithoutDamage(victim: Ped, baseDamage: single, healthShare: single) =
+        change victim 0 -(toDamageUnits (baseDamage * healthShare))
 
-    member _.StopAll() =
+    member _.Blast(victim: Ped, damage: single) =
+        let amount = toDamageUnits damage
+        let armour = game.ReadPedVitals(victim).Armour
+        let stopped = min amount armour
+        if stopped > 0 then game.SetPedArmour(victim, armour - stopped)
+        if amount > stopped then game.ApplyDamage(victim, amount - stopped)
+        amount > 0
+
+    member _.KeepFireOfDead(victim: Ped, burnSeconds: double option, now: TimeSpan) =
+        if burnSeconds.IsSome && not (fires.ContainsKey(victim.Value)) && game.IsOnFire(victim) then
+            fires.Add(victim.Value, FireState(victim, now, burnSeconds.Value, burnSeconds))
+        match fires.TryGetValue(victim.Value) with
+        | true, state ->
+            die state now
+            true
+        | _ -> false
+
+    member _.StopFires() =
         for state in fires.Values do
             if game.IsValidPed(state.Victim) then game.StopFire(state.Victim)
         fires.Clear()
+
+    member _.Advance(now: TimeSpan) =
+        if fires.Count > 0 then
+            finished.Clear()
+            for KeyValue(handle, state) in fires do
+                let isValid = game.IsValidPed(state.Victim)
+                if isValid && state.IsLeaving then keepBurningOutside state
+                if not isValid then finished.Add(handle)
+                elif not state.IsLeaving && now - state.StartedAt > timeToCatchFire && not (game.IsOnFire(state.Victim)) then finished.Add(handle)
+                else
+                    if game.IsDead(state.Victim) then die state now
+                    if now >= state.Deadline then
+                        game.StopFire(state.Victim)
+                        finished.Add(handle)
+            for handle in finished do fires.Remove(handle) |> ignore

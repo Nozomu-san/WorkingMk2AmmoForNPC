@@ -2,14 +2,8 @@ namespace WorkingMk2AmmoForNPC.Source
 
 open System
 
-[<Struct>]
-type internal WeibullIgnitionProfile =
-    { TargetRate: double
-      Fairness: double
-      Q: double }
-
 [<RequireQualifiedAccess>]
-module internal WeibullIgnitionProfile =
+module internal WeibullIgnition =
     let private expectedTrials q fairness =
         let mutable total = 1.0
         let mutable n = 1
@@ -45,21 +39,21 @@ module internal WeibullIgnitionProfile =
           Fairness = fairness
           Q = calibrateQ targetRate fairness }
 
-    let withOverrides
-        (targetRate: Nullable<double>)
-        (fairness: Nullable<double>)
-        (current: WeibullIgnitionProfile) =
-        create
-            (if targetRate.HasValue then targetRate.Value else current.TargetRate)
-            (if fairness.HasValue then fairness.Value else current.Fairness)
+    let drawStart (profile: WeibullIgnitionProfile) =
+        let mutable left = Random.Shared.NextDouble() / profile.TargetRate
+        let mutable failures = 0
+        let mutable survival = 1.0
+        while left > survival && failures < 65536 do
+            left <- left - survival
+            failures <- failures + 1
+            survival <- Math.Pow(profile.Q, Math.Pow(double failures, profile.Fairness))
+        failures
 
 [<Sealed>]
-type internal WeibullIgnitionState() =
-    let mutable failures = 0
+type internal WeibullIgnitionState(profile: WeibullIgnitionProfile) =
+    let mutable failures = WeibullIgnition.drawStart profile
 
-    member _.Reset() = failures <- 0
-
-    member _.TryNext(profile: WeibullIgnitionProfile) =
+    member _.TryNext() =
         let n = failures + 1
         let upper = Math.Pow(double n, profile.Fairness)
         let lower = Math.Pow(double (n - 1), profile.Fairness)
@@ -84,9 +78,11 @@ type internal WeibullIgnitionState() =
 type internal MagazineQuotaState() =
     let mutable slots : bool array = Array.empty
     let mutable nextIndex = 0
+    let mutable lastRate = 0.0
 
     member _.Reset(clipSize: int, rate: double) =
         let size = max 0 clipSize
+        lastRate <- rate
         let normalizedRate =
             if Double.IsFinite(rate) && rate > 0.0 && rate < 1.0 then
                 rate
@@ -111,12 +107,11 @@ type internal MagazineQuotaState() =
                 indices[j] <- tmp
                 slots[indices[i]] <- true
 
-    member _.TakeNext() =
+    member this.TakeNext() =
         if slots.Length = 0 then
             false
         else
-            if nextIndex >= slots.Length then
-                nextIndex <- 0
+            if nextIndex >= slots.Length then this.Reset(slots.Length, lastRate)
             let value = slots[nextIndex]
             nextIndex <- nextIndex + 1
             value

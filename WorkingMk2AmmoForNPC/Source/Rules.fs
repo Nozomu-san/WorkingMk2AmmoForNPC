@@ -4,33 +4,6 @@ open System
 open System.Collections.Generic
 
 [<RequireQualifiedAccess>]
-module internal Hashing =
-    let tryJoaat (originalName: string) =
-        if String.IsNullOrWhiteSpace(originalName) then
-            None
-        else
-            let mutable hash = 0u
-            let mutable valid = true
-            for character in originalName do
-                let lowered = Char.ToLowerInvariant(character)
-                if int lowered > 0x7F then
-                    valid <- false
-                elif valid then
-                    hash <- hash + uint32 (byte lowered)
-                    hash <- hash + (hash <<< 10)
-                    hash <- hash ^^^ (hash >>> 6)
-            if not valid then
-                None
-            else
-                hash <- hash + (hash <<< 3)
-                hash <- hash ^^^ (hash >>> 11)
-                hash <- hash + (hash <<< 15)
-                if hash = 0u then None else Some hash
-
-    let joaat originalName =
-        tryJoaat originalName |> Option.defaultValue 0u
-
-[<RequireQualifiedAccess>]
 module internal OriginalComponentCatalog =
     let bindings : OriginalComponentBinding array =
         [|
@@ -86,49 +59,10 @@ module internal OriginalComponentCatalog =
 
 [<RequireQualifiedAccess>]
 module internal RuleCatalog =
-    [<Literal>]
-    let ExplosiveAmmoExplosionType = 45
-
-    [<Literal>]
-    let ExplosiveAmmoShotgunExplosionType = 61
-
-    let private pumpShotgunExplosiveComponent =
-        Hashing.joaat "COMPONENT_PUMPSHOTGUN_MK2_CLIP_EXPLOSIVE"
-
-    let private tracerCadence componentName =
-        match componentName with
-        | "COMPONENT_PISTOL_MK2_CLIP_TRACER"
-        | "COMPONENT_SNSPISTOL_MK2_CLIP_TRACER"
-        | "COMPONENT_SMG_MK2_CLIP_TRACER"
-        | "COMPONENT_ASSAULTRIFLE_MK2_CLIP_TRACER"
-        | "COMPONENT_CARBINERIFLE_MK2_CLIP_TRACER"
-        | "COMPONENT_SPECIALCARBINE_MK2_CLIP_TRACER"
-        | "COMPONENT_BULLPUPRIFLE_MK2_CLIP_TRACER" ->
-            TracerCadence.create 1 3
-        | "COMPONENT_MARKSMANRIFLE_MK2_CLIP_TRACER" ->
-            TracerCadence.create 0 3
-        | "COMPONENT_COMBATMG_MK2_CLIP_TRACER" ->
-            TracerCadence.create 1 5
-        | "COMPONENT_REVOLVER_MK2_CLIP_TRACER" ->
-            TracerCadence.create 1 0
-        | _ ->
-            TracerCadence.defaultValue
-
     let private createRule componentName componentHash effect =
-        let explosionType =
-            match effect with
-            | Mk2AmmoEffect.Explosive when componentHash = pumpShotgunExplosiveComponent ->
-                ExplosiveAmmoShotgunExplosionType
-            | Mk2AmmoEffect.Explosive ->
-                ExplosiveAmmoExplosionType
-            | _ ->
-                -1
-
         { ComponentName = componentName
           ComponentHash = componentHash
-          Effect = effect
-          TracerCadence = tracerCadence componentName
-          ExplosionType = explosionType }
+          Effect = effect }
 
     let private rules =
         let values = ResizeArray<ComponentRule>()
@@ -189,20 +123,30 @@ module internal RuleCatalog =
             | true, candidates -> Some candidates
             | _ -> None
 
-    let tryResolveComponent
-        (weaponHash: uint32)
-        (hasComponent: uint32 -> bool) =
-        match tryGetCandidates weaponHash with
+[<Sealed>]
+type internal DeclaredAmmo(steps: FormulaStep array) =
+    let pairs =
+        [ for step in steps do
+              match step.Ammo with
+              | Mk2AmmoEffect.GameAmmo name -> for weapon in step.Weapons do weapon, (Hashing.joaat name, step.Ammo)
+              | _ -> () ]
+    let byWeapon = pairs |> List.groupBy fst |> List.map (fun (weapon, found) -> weapon, found |> List.map snd |> Map) |> Map
+
+    member _.All = pairs |> List.map (snd >> snd) |> List.distinct
+
+    member _.Explosive =
+        [ for step in steps do
+              match step.Ammo with
+              | Mk2AmmoEffect.GameAmmo name when step.Actions |> List.exists _.IsExplode ->
+                  for weapon in step.Weapons do struct (weapon, Hashing.joaat name)
+              | _ -> () ]
+        |> List.distinct
+
+    member _.Has(weapon: uint32) = byWeapon.ContainsKey(weapon)
+
+    member _.TryResolve(weapon: uint32, readAmmoType: unit -> uint32) =
+        match Map.tryFind weapon byWeapon with
         | None -> None
-        | Some candidates ->
-            let mutable resolved : ComponentRule option = None
-            let mutable ambiguous = false
-            let mutable index = 0
-            while index < candidates.Length && not ambiguous do
-                let candidate = candidates[index]
-                if hasComponent candidate.ComponentHash then
-                    match resolved with
-                    | None -> resolved <- Some candidate
-                    | Some _ -> ambiguous <- true
-                index <- index + 1
-            if ambiguous then None else resolved
+        | Some known ->
+            Map.tryFind (readAmmoType ()) known
+            |> Option.map (fun ammo -> { ComponentName = string ammo; ComponentHash = 0u; Effect = ammo })
